@@ -28,7 +28,18 @@ ERC20_TRANSFER = HexBytes(
 )
 ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
 SUMMARY_INTERVAL = 24 * 60 * 60
-INITIAL_BLOCK_RANGE = 100_000
+# eth_getLogs range per query. Free/public RPCs commonly reject ranges
+# far smaller than the old 100,000; _scan_range halves this on limit errors.
+INITIAL_BLOCK_RANGE = 5_000
+# When there is no checkpoint and no history API key, only scan this many
+# recent blocks instead of from block 0 (which is tens of millions of
+# blocks and thousands of getLogs calls). Override with
+# NFT_HISTORY_START_BLOCK for an exact start, or set ETHERSCAN_API_KEY to
+# load the wallet's full NFT history from the history API instead.
+try:
+    INITIAL_SCAN_BLOCKS = int(os.getenv("NFT_INITIAL_SCAN_BLOCKS", "500000"))
+except ValueError:
+    INITIAL_SCAN_BLOCKS = 500_000
 HISTORY_API_URL = "https://api.etherscan.io/v2/api"
 HISTORY_API_PAGE_SIZE = 1000
 logger = logging.getLogger(__name__)
@@ -144,8 +155,12 @@ class NftChainMonitor:
         contract = self.web3.to_checksum_address(log["address"])
 
         if event_signature == ERC721_TRANSFER:
-            if len(topics) < 4:
-                raise ValueError("Malformed ERC-721 Transfer log.")
+            if len(topics) != 4:
+                # ERC-20 Transfer has the same topic signature but only
+                # 3 topics (no token ID). It is not an NFT movement;
+                # skipping it is essential, otherwise one ERC-20
+                # transfer stalls the holdings scan forever.
+                return []
             sender = self._topic_address(topics[1])
             recipient = self._topic_address(topics[2])
             token_id = str(int.from_bytes(bytes(topics[3]), "big"))
@@ -153,7 +168,8 @@ class NftChainMonitor:
 
         if event_signature == ERC1155_TRANSFER_SINGLE:
             if len(topics) < 4:
-                raise ValueError("Malformed ERC-1155 TransferSingle log.")
+                logger.warning("Skipping malformed ERC-1155 TransferSingle log.")
+                return []
             sender = self._topic_address(topics[2])
             recipient = self._topic_address(topics[3])
             token_id, quantity = decode(
@@ -164,7 +180,8 @@ class NftChainMonitor:
 
         if event_signature == ERC1155_TRANSFER_BATCH:
             if len(topics) < 4:
-                raise ValueError("Malformed ERC-1155 TransferBatch log.")
+                logger.warning("Skipping malformed ERC-1155 TransferBatch log.")
+                return []
             sender = self._topic_address(topics[2])
             recipient = self._topic_address(topics[3])
             token_ids, quantities = decode(
@@ -381,7 +398,7 @@ class NftChainMonitor:
             f"📊 <b>{'Initial' if initial else 'Daily'} on-chain NFT holdings "
             f"({len(holdings)} token IDs)</b>",
             f"<b>Wallet:</b> <code>{self.wallet_address}</code>",
-            f"<i>On-chain holdings only; this report does not include marketplace floor prices.</i>",
+            "<i>On-chain holdings only; this report does not include marketplace floor prices.</i>",
         ]
         messages = []
         current = "\n".join(header)
@@ -405,9 +422,46 @@ class NftChainMonitor:
         async with self._scan_lock:
             latest_block = await asyncio.to_thread(lambda: self.web3.eth.block_number)
             last_scanned = self._get_state("last_scanned_block")
-            last_scanned_block = int(last_scanned) if last_scanned is not None else -1
-            start_block = last_scanned_block + 1
             completed_initial_scan = self._get_state("initial_scan_complete") == "1"
+            if last_scanned is None and not completed_initial_scan:
+                # First run: prefer the history API (full wallet history
+                # in a few paginated calls) when a key is configured.
+                if os.getenv("BSC_HISTORY_API_KEY") or os.getenv("ETHERSCAN_API_KEY"):
+                    try:
+                        logs = await self._query_history_api(0, latest_block)
+                        self._apply_logs(logs, latest_block)
+                        self._set_state("initial_scan_complete", "1")
+                        return {
+                            "start_block": 0,
+                            "end_block": latest_block,
+                            "scanned_blocks": latest_block + 1,
+                            "holding_count": len(self._get_holdings()),
+                            "initial_scan_completed": 1,
+                            "initial_scan_complete": 1,
+                        }
+                    except Exception:
+                        logger.exception(
+                            "History API initial scan failed; falling back "
+                            "to a bounded recent-block scan."
+                        )
+                start_env = os.getenv("NFT_HISTORY_START_BLOCK")
+                if start_env and start_env.isdigit():
+                    first_block = int(start_env)
+                else:
+                    first_block = max(0, latest_block - INITIAL_SCAN_BLOCKS)
+                    logger.warning(
+                        "No history API key: initial holdings scan starts "
+                        "at block %s (last %s blocks). NFTs received before "
+                        "that will not be listed. Set ETHERSCAN_API_KEY or "
+                        "NFT_HISTORY_START_BLOCK for a fuller history.",
+                        first_block,
+                        INITIAL_SCAN_BLOCKS,
+                    )
+                last_scanned_block = first_block - 1
+                self._set_state("last_scanned_block", str(last_scanned_block))
+            else:
+                last_scanned_block = int(last_scanned) if last_scanned is not None else -1
+            start_block = last_scanned_block + 1
 
             while last_scanned_block < latest_block:
                 try:
@@ -426,7 +480,13 @@ class NftChainMonitor:
                 self._apply_logs(logs, scanned_to)
                 last_scanned_block = scanned_to
                 if completed_initial_scan:
-                    await self._notify_movements(logs)
+                    try:
+                        await self._notify_movements(logs)
+                    except Exception:
+                        logger.exception(
+                            "NFT movement notification failed; holdings "
+                            "checkpoint was still saved."
+                        )
                 await self._send_progress(last_scanned_block, latest_block)
 
             initial_scan_completed = not completed_initial_scan

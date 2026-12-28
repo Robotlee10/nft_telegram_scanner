@@ -35,8 +35,11 @@ for logger_name in ["httpx", "httpcore", "urllib3", "requests"]:
 # ==========================================
 # CONFIGURATION & HIGH-SPEED RPC POOLS
 # ==========================================
-BSC_WSS_URL = os.getenv("BSC_WSS_URL")
-BSC_HTTP_URL = os.getenv("BSC_HTTP_URL")
+# Public defaults so a missing .env entry degrades to a working RPC instead
+# of a silent reconnect loop / localhost provider. Override in .env for a
+# private or higher-limit endpoint.
+BSC_WSS_URL = os.getenv("BSC_WSS_URL", "wss://bsc-rpc.publicnode.com")
+BSC_HTTP_URL = os.getenv("BSC_HTTP_URL", "https://bsc-rpc.publicnode.com")
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "YOUR_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "YOUR_CHAT_ID")
@@ -61,12 +64,35 @@ ZERO_ADDRESS_TOPIC = HexBytes("0x00000000000000000000000000000000000000000000000
 ERC1155_TRANSFER_SINGLE_TOPIC = HexBytes("0xc3d58168c5ae7397731d063d5bbf3d657854427343f4c083240f7aacaa2d0f62")
 ERC1155_TRANSFER_BATCH_TOPIC = HexBytes("0x4a39dc06d4c0dbc64b70af90fd698a233a518aa5d07e595d983b8c0526c8f7fb")
 
+# Selectors verified against keccak256(signature)[:4]. Note: the previous
+# freeMint() entry used 0x438d1d8f, which is not the freeMint() selector
+# (0x5b70ea9f), so that call could never have worked.
+# "{wallet}" is replaced with the caller's address, zero-padded to 32 bytes.
 MINT_FUNCTIONS = [
-    {"name": "mint(1)", "data": "a0712d680000000000000000000000000000000000000000000000000000000000000001"},
-    {"name": "freeMint()", "data": "0x438d1d8f"},
-    {"name": "mint(0)", "data": "a0712d680000000000000000000000000000000000000000000000000000000000000000"},
-    {"name": "claim()", "data": "0x4e71d92d"}
+    {"name": "mint(1)", "data": "0xa0712d680000000000000000000000000000000000000000000000000000000000000001"},
+    {"name": "mint()", "data": "0x1249c58b"},
+    {"name": "freeMint()", "data": "0x5b70ea9f"},
+    {"name": "claim()", "data": "0x4e71d92d"},
+    {"name": "publicMint()", "data": "0x26092b83"},
+    {"name": "mintNFT()", "data": "0x14f710fe"},
+    {"name": "safeMint()", "data": "0x6871ee40"},
+    {"name": "claimNFT()", "data": "0x672756ad"},
+    {"name": "mint(address)", "data": "0x6a627842{wallet}"},
+    {"name": "safeMint(address)", "data": "0x40d097c3{wallet}"},
+    {
+        "name": "mint(address,uint256)",
+        "data": "0x40c10f19{wallet}"
+        "0000000000000000000000000000000000000000000000000000000000000001",
+    },
+    {"name": "mint(0)", "data": "0xa0712d680000000000000000000000000000000000000000000000000000000000000000"},
 ]
+
+
+def mint_calldata(template: str, wallet_address: str) -> str:
+    """Resolve a mint calldata template for a specific caller/recipient."""
+    return template.format(
+        wallet=wallet_address.lower().removeprefix("0x").zfill(64)
+    )
 
 # ABIs for Inspections
 ERC165_ABI = [
@@ -127,7 +153,7 @@ DB_FILE = Path(__file__).resolve().with_name("agentic_mints.db")
 MAX_QUALITY_CHECKS = 7
 _AUTO_MINT_THRESHOLD_VALUE = dotenv_values(DOTENV_PATH).get("AUTO_MINT_THRESHOLD")
 if _AUTO_MINT_THRESHOLD_VALUE is None:
-    _AUTO_MINT_THRESHOLD_VALUE = os.getenv("AUTO_MINT_THRESHOLD", "6")
+    _AUTO_MINT_THRESHOLD_VALUE = os.getenv("AUTO_MINT_THRESHOLD", "4")
 try:
     AUTO_MINT_THRESHOLD = int(_AUTO_MINT_THRESHOLD_VALUE)
 except (TypeError, ValueError) as error:
@@ -135,6 +161,39 @@ except (TypeError, ValueError) as error:
 if not 0 <= AUTO_MINT_THRESHOLD <= MAX_QUALITY_CHECKS:
     raise ValueError("AUTO_MINT_THRESHOLD must be an integer from 0 to 7.")
 WALLET_NOT_CONNECTED_ERROR = "Binance Agentic Wallet is not connected."
+
+# Public (non-exclusive) mints only alert at or above this score, so the
+# scanner does not flood Telegram with every mint on BNB Chain. Exclusive
+# agent-wallet mints always alert.
+try:
+    ALERT_THRESHOLD = int(os.getenv("ALERT_THRESHOLD", "4"))
+except ValueError as error:
+    raise ValueError("ALERT_THRESHOLD must be an integer from 0 to 7.") from error
+if not 0 <= ALERT_THRESHOLD <= MAX_QUALITY_CHECKS:
+    raise ValueError("ALERT_THRESHOLD must be an integer from 0 to 7.")
+
+try:
+    MAX_CONCURRENT_CANDIDATES = int(os.getenv("MAX_CONCURRENT_CANDIDATES", "4"))
+except ValueError as error:
+    raise ValueError("MAX_CONCURRENT_CANDIDATES must be a positive integer.") from error
+if MAX_CONCURRENT_CANDIDATES < 1:
+    raise ValueError("MAX_CONCURRENT_CANDIDATES must be a positive integer.")
+
+
+def validate_config() -> list[str]:
+    """Return human-readable configuration problems (empty when usable)."""
+    problems = []
+    if not TELEGRAM_BOT_TOKEN or TELEGRAM_BOT_TOKEN == "YOUR_BOT_TOKEN":
+        problems.append("TELEGRAM_BOT_TOKEN is not set in .env")
+    if not TELEGRAM_CHAT_ID or TELEGRAM_CHAT_ID == "YOUR_CHAT_ID":
+        problems.append("TELEGRAM_CHAT_ID is not set in .env")
+    if not MY_AGENTIC_WALLET or not AsyncWeb3.is_address(MY_AGENTIC_WALLET):
+        problems.append("MY_AGENTIC_WALLET is not a valid address in .env")
+    if not BSC_WSS_URL.startswith(("ws://", "wss://")):
+        problems.append("BSC_WSS_URL must be a ws:// or wss:// URL")
+    if not BSC_HTTP_URL.startswith(("http://", "https://")):
+        problems.append("BSC_HTTP_URL must be an http:// or https:// URL")
+    return problems
 MAX_METADATA_BYTES = 512 * 1024
 ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
 
@@ -167,7 +226,7 @@ def get_mint_recipient(log) -> str | None:
     recipient_index = 2 if event_topic == ERC721_TRANSFER_TOPIC.hex().lower() else 3
     if len(log["topics"]) <= recipient_index:
         return None
-    return "0x" + log["topics"][recipient_index].hex().removeprefix("0x").lower()
+    return "0x" + log["topics"][recipient_index].hex().removeprefix("0x").lower()[-40:]
 
 
 def topic_to_rpc_hex(topic: HexBytes) -> str:
@@ -437,7 +496,14 @@ async def verify_is_nft_contract(contract_address: str) -> tuple[bool, str]:
     return False, "Non-NFT"
 
 async def already_owns_nft(contract_address: str) -> bool | None:
-    """Return unknown on an RPC failure instead of treating it as no ownership."""
+    """True if the wallet already holds this NFT, False if it does not,
+    None only when an ERC-721 balance check genuinely cannot be read.
+
+    ERC-1155 balances are per token ID and cannot be aggregated without
+    knowing the IDs, so they return False (not owned) instead of blocking
+    the candidate entirely; queue de-duplication still prevents repeat
+    auto-mints of the same contract/function.
+    """
     try:
         if not MY_AGENTIC_WALLET or not w3_http.is_address(MY_AGENTIC_WALLET):
             return None
@@ -447,28 +513,26 @@ async def already_owns_nft(contract_address: str) -> bool | None:
         interface_contract = w3_http.eth.contract(
             address=checksum_target, abi=ERC165_ABI
         )
-        supports_erc721 = await interface_contract.functions.supportsInterface(
-            bytes.fromhex(ERC721_INTERFACE_ID[2:])
-        ).call()
-        if not supports_erc721:
-            logging.info(
-                "Ownership cannot be aggregated for non-ERC721 contract %s; "
-                "automatic/manual mint actions remain blocked.",
-                contract_address,
-            )
-            return None
+        try:
+            supports_erc721 = await interface_contract.functions.supportsInterface(
+                bytes.fromhex(ERC721_INTERFACE_ID[2:])
+            ).call()
+        except Exception:
+            supports_erc721 = None
+        if supports_erc721 is False:
+            # ERC-1155 (or another standard): balanceOf(address) is not
+            # meaningful, and "unknown" must not kill the candidate.
+            return False
 
         contract = w3_http.eth.contract(address=checksum_target, abi=BALANCE_ABI)
         balance = await contract.functions.balanceOf(checksum_wallet).call()
-        
         if balance > 0:
             logging.info(f"Skipped {contract_address}: Wallet already holds {balance} NFT(s).")
             return True
+        return False
     except Exception as e:
         logging.warning("Could not verify NFT ownership for %s: %s", contract_address, e)
         return None
-        
-    return False
 
 
 def _is_explicit_access_denial(error: Exception) -> bool:
@@ -494,10 +558,22 @@ def _is_explicit_access_denial(error: Exception) -> bool:
 async def inspect_mint_access(
     contract_address: str, mint_value_wei: int = 0
 ) -> tuple[str | None, bool, str]:
+    """Classify the best supported mint function for this contract.
+
+    Returns (function_name, is_exclusive, reason):
+    - exclusive: the configured wallet can mint, the control wallet cannot
+      (explicit access denial, or any other control-only failure).
+    - public: both wallets can mint (is_exclusive=False, function set).
+    - none: no supported function simulates for the configured wallet.
+
+    Every function is tried; an unclassified control failure on one
+    function no longer hides a later exclusive function.
+    """
     checksum_target = w3_http.to_checksum_address(contract_address)
     checksum_agentic = w3_http.to_checksum_address(MY_AGENTIC_WALLET)
     checksum_control = w3_http.to_checksum_address(CONTROL_WALLET_NO_ID)
     public_function = None
+    probable_exclusive = None
 
     for fn in MINT_FUNCTIONS:
         try:
@@ -505,7 +581,7 @@ async def inspect_mint_access(
                 "from": checksum_agentic,
                 "to": checksum_target,
                 "value": Wei(mint_value_wei),
-                "data": HexBytes(fn["data"]),
+                "data": HexBytes(mint_calldata(fn["data"], checksum_agentic)),
             }
             await w3_http.eth.call(tx_agentic)
         except Exception as error:
@@ -522,7 +598,7 @@ async def inspect_mint_access(
                 "from": checksum_control,
                 "to": checksum_target,
                 "value": Wei(mint_value_wei),
-                "data": HexBytes(fn["data"]),
+                "data": HexBytes(mint_calldata(fn["data"], checksum_control)),
             }
             await w3_http.eth.call(tx_control)
         except Exception as error:
@@ -532,17 +608,21 @@ async def inspect_mint_access(
                     True,
                     "Configured wallet passed; control wallet received an explicit access denial.",
                 )
-            return (
-                fn["name"],
-                False,
-                "Control-wallet simulation failed for an unclassified reason; access gate is unknown.",
-            )
+            if probable_exclusive is None:
+                probable_exclusive = (
+                    fn["name"],
+                    "Configured wallet passed; control wallet failed "
+                    f"({str(error)[:120]}), so the mint appears gated.",
+                )
+            continue
 
         if public_function is None:
             public_function = fn["name"]
 
+    if probable_exclusive is not None:
+        return probable_exclusive[0], True, probable_exclusive[1]
     if public_function:
-        return public_function, False, "Supported mint function is callable by the control wallet."
+        return public_function, False, "Supported mint function is callable by any wallet (public mint)."
     return None, False, "No supported mint function passed simulation."
 
 
@@ -617,7 +697,7 @@ async def inspect_mint_conditions(
 
 async def simulate_exclusive_agentic_mint(contract_address: str) -> tuple[bool, str, str]:
     function_name, is_exclusive, reason = await inspect_mint_access(contract_address)
-    return is_exclusive, function_name if is_exclusive and function_name else "None", reason
+    return is_exclusive, function_name or "None", reason
 
 
 async def _safe_metadata_url(uri: str) -> str:
@@ -685,18 +765,20 @@ async def _fetch_metadata_json(
         async with http_client.stream(
             "GET",
             url,
-            follow_redirects=False,
+            follow_redirects=True,
             timeout=httpx.Timeout(6.0),
         ) as response:
-            if response.is_redirect:
-                raise ValueError("Metadata URL redirects are not followed.")
             response.raise_for_status()
             content_type = response.headers.get(
                 "content-type", ""
             ).split(";", 1)[0].strip().lower()
-            if not (
-                content_type == "application/json"
-                or content_type == "application/ld+json"
+            if content_type and not (
+                content_type in {
+                    "application/json",
+                    "application/ld+json",
+                    "text/plain",
+                    "application/octet-stream",
+                }
                 or (
                     content_type.startswith("application/")
                     and content_type.endswith("+json")
@@ -761,11 +843,9 @@ async def _check_asset_available(
         "GET",
         url,
         headers={"Range": "bytes=0-1023"},
-        follow_redirects=False,
+        follow_redirects=True,
         timeout=httpx.Timeout(6.0),
     ) as response:
-        if response.is_redirect:
-            return False
         response.raise_for_status()
         content_type = response.headers.get("content-type", "").split(";", 1)[0].lower()
         if not (
@@ -947,28 +1027,21 @@ async def _inspect_contract_risk(
             "owner_address": None,
         }
 
+    # Only controls that can rug, freeze, or seize the collection fail
+    # this check. Ordinary Ownable surface (transferOwnership, pause,
+    # setBaseURI, price/supply setters) is present on almost every NFT
+    # contract and previously made this point nearly unwinnable.
     risky_fragments = (
         "upgrade",
         "implementation",
         "changeadmin",
-        "transferownership",
-        "setowner",
         "blacklist",
         "denylist",
-        "pause",
         "freeze",
-        "setbase",
-        "settokenuri",
-        "setmint",
-        "setsale",
-        "setprice",
-        "setmaxsupply",
-        "setwhitelist",
-        "setallowlist",
-        "setroyalty",
-        "grantrole",
-        "revokerole",
-        "setrole",
+        "seize",
+        "confiscate",
+        "forceburn",
+        "burnfrom",
     )
     exposed_controls: set[str] = set()
     for item in abi:
@@ -1221,6 +1294,7 @@ async def send_telegram_alert(
     queue_status: str | None = None,
     is_reminder: bool = False,
     manual_mint_available: bool = True,
+    is_exclusive: bool = True,
 ):
 
     details = quality_report["details"]
@@ -1232,7 +1306,11 @@ async def send_telegram_alert(
         else (
             "🚨 <b>EXCLUSIVE AGENTIC FREE NFT DETECTED — AUTOMINT QUEUED</b> 🚨"
             if queue_status == "queued"
-            else "🚨 <b>EXCLUSIVE AGENTIC FREE NFT DETECTED</b> 🚨"
+            else (
+                "🚨 <b>EXCLUSIVE AGENTIC FREE NFT DETECTED</b> 🚨"
+                if is_exclusive
+                else "🆓 <b>PUBLIC FREE NFT MINT DETECTED</b> 🆓"
+            )
         )
     )
 
@@ -1240,7 +1318,7 @@ async def send_telegram_alert(
         f"{header_title}\n\n"
         f"📄 <b>Contract Address:</b> <code>{html.escape(contract)}</code>\n"
         f"🎨 <b>NFT Standard:</b> ✅ {html.escape(nft_standard)}\n"
-        f"🛡️ <b>Access Gate:</b> 🔒 {html.escape(access_gate)}\n"
+        f"🛡️ <b>Access Gate:</b> {'🔒' if is_exclusive else '🌐'} {html.escape(access_gate)}\n"
         f"⚙️ <b>Function:</b> <code>{html.escape(func_name)}</code>\n\n"
         f"📊 <b>Quality Score:</b> <b>{passed_count}/{MAX_QUALITY_CHECKS} Passed</b>\n"
         f"1️⃣ <b>On-Chain Activity:</b> "
@@ -1330,6 +1408,10 @@ async def send_telegram_alert(
 # PIPELINE WITH LOCAL CACHE & QUALITY FILTER FOR REMINDERS
 # ==========================================
 ACTIVE_PROCESSING = set()
+_CANDIDATE_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_CANDIDATES)
+_PENDING_CANDIDATES = 0
+MAX_PENDING_CANDIDATES = 200
+
 
 async def process_contract_candidate(http_client: httpx.AsyncClient, contract_address: str, tx_hash: str):
     addr = contract_address.lower()
@@ -1337,80 +1419,34 @@ async def process_contract_candidate(http_client: httpx.AsyncClient, contract_ad
     # Prevent concurrent duplicate processing for the same contract in flight
     if addr in ACTIVE_PROCESSING:
         return
-    
+
     ACTIVE_PROCESSING.add(addr)
     try:
         # Give HTTP provider 1.5 seconds to ensure block indexing/receipt sync is ready
         await asyncio.sleep(1.5)
-        
-        # 1. Fetch record from local SQLite DB
-        record = get_local_record(addr)
 
+        record = get_local_record(addr)
+        is_reminder = False
         if record:
             if record["minted"] is True:
                 return
-
             last_notified_str = record["last_notified_at"]
             if last_notified_str:
                 try:
                     last_dt = datetime.fromisoformat(last_notified_str.replace("Z", "+00:00"))
-                    now_dt = datetime.now(timezone.utc)
-                    elapsed_seconds = (now_dt - last_dt).total_seconds()
-
-                    # Ignore candidate if notified less than 1 hour ago
+                    elapsed_seconds = (
+                        datetime.now(timezone.utc) - last_dt
+                    ).total_seconds()
                     if elapsed_seconds < 3600:
                         logging.info("Skipped %s: reminder cooldown has not expired.", addr)
                         return
                 except Exception as e:
                     logging.debug(f"Timestamp parse error: {e}")
                     return
+            is_reminder = True
 
-            # Passed 1 hour without being minted -> Run quality checks again
-            ownership = await already_owns_nft(addr)
-            function_name, is_exclusive, access_reason = await inspect_mint_access(addr)
-            mint_conditions = (
-                await inspect_mint_conditions(addr)
-                if function_name and is_exclusive
-                else {"safe": False, "blockers": [access_reason]}
-            )
-            quality_report = await run_quality_checks(http_client, addr, tx_hash)
-            quality_report["mint_conditions"] = mint_conditions
-            add_required_mint_checks(
-                quality_report,
-                ownership_verified=ownership is False,
-                access_gate_verified=is_exclusive and function_name == record["function_name"],
-                live_conditions_safe=bool(mint_conditions["safe"]),
-                mint_cost_allowed=is_mint_cost_allowed(0),
-            )
-
-            if (
-                is_auto_mint_eligible(quality_report)
-                and auto_mint_waiting_for_wallet_login(addr, record["function_name"])
-            ):
-                queue_status = queue_auto_mint(addr, record["function_name"], quality_report)
-                save_local_record(addr, record["nft_standard"], record["function_name"], tx_hash, minted=False)
-                await send_telegram_alert(
-                    http_client,
-                    contract=addr,
-                    nft_standard=record["nft_standard"],
-                    func_name=record["function_name"],
-                    tx_hash=tx_hash,
-                    quality_report=quality_report,
-                    access_gate=f"Configured agent wallet only ({access_reason})",
-                    queue_status=queue_status,
-                    is_reminder=True,
-                    manual_mint_available=queue_status not in {"queued", "already_exists"},
-                )
-            else:
-                logging.info(
-                    "Skipped 1-hour reminder for %s: automint is not waiting only on wallet sign-in "
-                    "or quality requirements are no longer met (%s).",
-                    addr,
-                    quality_report["score_str"],
-                )
-            return
-
-        # Run Full Inspection Pipeline
+        # Full inspection pipeline (also used for 1-hour reminders, so a
+        # candidate that missed auto-mint earlier can still queue later).
         is_nft, nft_standard = await verify_is_nft_contract(addr)
         if not is_nft:
             logging.info("Ignored mint event from non-NFT contract %s.", addr)
@@ -1419,69 +1455,94 @@ async def process_contract_candidate(http_client: httpx.AsyncClient, contract_ad
         ownership = await already_owns_nft(addr)
         if ownership is True:
             return
-        if ownership is None:
-            logging.warning(
-                "Skipped automatic mint candidate %s because wallet ownership is unknown.",
-                addr,
-            )
+        # ownership=None only blocks auto-mint (required check below);
+        # it no longer suppresses the alert or manual mint.
+
+        function_name, is_exclusive, access_reason = await inspect_mint_access(addr)
+        if not function_name:
+            logging.info("Ignored NFT %s: %s", addr, access_reason)
             return
 
-        is_exclusive, func_name, reason = await simulate_exclusive_agentic_mint(addr)
-        if not is_exclusive:
-            logging.info("Ignored NFT %s: %s", addr, reason)
-            return
-
-        # Candidate Passed Entry Rules -> Run Quality Checks & Save
         quality_report = await run_quality_checks(http_client, addr, tx_hash)
         mint_conditions = await inspect_mint_conditions(addr)
         quality_report["mint_conditions"] = mint_conditions
         add_required_mint_checks(
             quality_report,
             ownership_verified=ownership is False,
-            access_gate_verified=is_exclusive and func_name != "None",
+            # Auto-mint stays exclusive-only; public mints alert for a
+            # manual decision instead of minting unattended.
+            access_gate_verified=is_exclusive,
             live_conditions_safe=bool(mint_conditions["safe"]),
             mint_cost_allowed=is_mint_cost_allowed(0),
         )
 
-        save_local_record(addr, nft_standard, func_name, tx_hash, minted=False)
-        queue_status = queue_auto_mint(addr, func_name, quality_report)
-        
-        # Notify for ALL valid initial NFT detections with score included
+        queue_status = queue_auto_mint(addr, function_name, quality_report)
+        passed = quality_report["passed_count"]
+
+        should_alert = (
+            is_exclusive
+            or queue_status == "queued"
+            or passed >= ALERT_THRESHOLD
+        )
+        if not should_alert:
+            logging.info(
+                "Public mint %s scored %s, below alert threshold %s; not alerting.",
+                addr,
+                quality_report["score_str"],
+                ALERT_THRESHOLD,
+            )
+            # Still record it so the 1-hour cooldown dedups repeat events.
+            save_local_record(addr, nft_standard, function_name, tx_hash, minted=False)
+            return
+
+        save_local_record(addr, nft_standard, function_name, tx_hash, minted=False)
         await send_telegram_alert(
             http_client,
             addr,
             nft_standard,
-            func_name,
+            function_name,
             tx_hash,
             quality_report,
-            access_gate=f"Configured agent wallet only ({reason})",
+            access_gate=(
+                f"Configured agent wallet only ({access_reason})"
+                if is_exclusive
+                else f"Public mint ({access_reason})"
+            ),
             queue_status=queue_status,
-            is_reminder=False,
+            is_reminder=is_reminder,
             manual_mint_available=queue_status not in {"queued", "already_exists"},
+            is_exclusive=is_exclusive,
         )
         logging.info(
-            "Detected %s NFT %s; auto-mint queue status: %s.",
+            "Detected %s NFT %s (exclusive=%s, score=%s); auto-mint queue status: %s.",
             nft_standard,
             addr,
+            is_exclusive,
+            quality_report["score_str"],
             queue_status,
         )
 
     except Exception:
         logging.exception("Failed processing mint candidate %s (tx %s).", addr, tx_hash)
     finally:
-        ACTIVE_PROCESSING.remove(addr)
+        ACTIVE_PROCESSING.discard(addr)
 
 
 async def process_contract_candidate_logged(
     http_client: httpx.AsyncClient, contract_address: str, tx_hash: str
 ) -> None:
+    global _PENDING_CANDIDATES
     try:
-        await process_contract_candidate(http_client, contract_address, tx_hash)
+        async with _CANDIDATE_SEMAPHORE:
+            await process_contract_candidate(http_client, contract_address, tx_hash)
     except Exception:
         logging.exception("Unhandled candidate processing error for %s (tx %s).", contract_address, tx_hash)
+    finally:
+        _PENDING_CANDIDATES = max(0, _PENDING_CANDIDATES - 1)
 
 
 def queue_candidate_from_notification(http_client: httpx.AsyncClient, message: dict) -> None:
+    global _PENDING_CANDIDATES
     if message.get("method") != "eth_subscription":
         return
     log = message.get("params", {}).get("result", {})
@@ -1489,6 +1550,16 @@ def queue_candidate_from_notification(http_client: httpx.AsyncClient, message: d
     transaction_hash = log.get("transactionHash")
     if not contract_address or not transaction_hash:
         return
+    if contract_address.lower() in ACTIVE_PROCESSING:
+        return
+    if _PENDING_CANDIDATES >= MAX_PENDING_CANDIDATES:
+        logging.warning(
+            "Candidate queue full (%s pending); dropping mint event for %s.",
+            _PENDING_CANDIDATES,
+            contract_address,
+        )
+        return
+    _PENDING_CANDIDATES += 1
     logging.info(
         "Received NFT mint event for %s in block %s.",
         contract_address,
@@ -1523,6 +1594,7 @@ async def listen_onchain_websocket():
         ],
     )
 
+    reconnect_delay = 5
     async with httpx.AsyncClient(follow_redirects=True) as http_client:
         while True:
             try:
@@ -1558,6 +1630,7 @@ async def listen_onchain_websocket():
                         subscriptions.add(response["result"])
 
                     logging.info("BSC mint event subscriptions are active.")
+                    reconnect_delay = 5
                     async for raw_message in websocket:
                         message = json.loads(raw_message)
                         if (
@@ -1566,13 +1639,31 @@ async def listen_onchain_websocket():
                         ):
                             queue_candidate_from_notification(http_client, message)
             except Exception as e:
-                logging.warning("BSC WebSocket scanner disconnected; reconnecting: %s", e)
-                await asyncio.sleep(5)
+                logging.warning(
+                    "BSC WebSocket scanner disconnected; reconnecting in %ss: %s",
+                    reconnect_delay,
+                    e,
+                )
+                await asyncio.sleep(reconnect_delay)
+                reconnect_delay = min(reconnect_delay * 2, 120)
 
 # ==========================================
 # MAIN LOOP
 # ==========================================
 async def main():
+    problems = validate_config()
+    if problems:
+        for problem in problems:
+            logging.error("Configuration error: %s", problem)
+        raise SystemExit(
+            "Fix the .env configuration above and restart. "
+            "See README.md for the required variables."
+        )
+    if not os.getenv("ETHERSCAN_API_KEY"):
+        logging.warning(
+            "ETHERSCAN_API_KEY is not set: source verification will fail, "
+            "which lowers quality scores and may block auto-mint."
+        )
     init_db()
     await listen_onchain_websocket()
 

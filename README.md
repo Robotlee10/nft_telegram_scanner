@@ -7,17 +7,22 @@ NFTs through the Binance Agentic Wallet CLI.
 ## Features
 
 - Watches BNB Chain ERC-721 and ERC-1155 mint events over WebSocket.
-- Checks whether a candidate supports ERC-721/ERC-1155, whether the configured
-  wallet can currently simulate a supported mint function, and whether a
-  control-wallet failure contains a recognizable access-denial reason.
-- Scores four technical checks: validated metadata and an available asset,
-  verified source/ABI, no detected proxy, and no recognized high-risk admin
-  controls. Activity, minter distribution, royalties, supply caps, and deployer
-  history are displayed as informational signals and do not increase the score.
-- Automatically queues only candidates that pass all four technical checks
-  plus ownership, explicit access-gate, live-call, mint-condition, and cost
-  safety checks. The worker repeats those checks and validates the exact wallet
-  preview immediately before execution.
+- Checks whether a candidate supports ERC-721/ERC-1155 and whether the
+  configured wallet can currently simulate a supported mint function. A
+  control wallet distinguishes exclusive agent-wallet mints (control cannot
+  mint) from public mints (anyone can mint).
+- Scores seven checks: validated metadata and an available asset, verified
+  source/ABI, no detected proxy, no high-risk admin controls (upgrade,
+  blacklist, freeze, seize), recent mint activity, minter diversity, and
+  supply cap / ERC-2981 royalties.
+- Exclusive mints always send a Telegram alert. Public mints alert only at
+  or above `ALERT_THRESHOLD` (default 4/7) so Telegram is not flooded with
+  every mint on BNB Chain; they are never auto-minted.
+- Automatically queues only exclusive candidates scoring at least
+  `AUTO_MINT_THRESHOLD` (default 4/7) that also pass ownership, live-call,
+  mint-condition, and cost safety checks. The worker repeats those checks
+  and validates the exact wallet preview immediately before execution.
+  Blocked queue entries retry with backoff instead of dying permanently.
 - Requires a successful receipt and an NFT mint-transfer event from the zero
   address to the configured wallet before reporting mint success. Confirmed
   token IDs and transaction hashes are saved in SQLite.
@@ -81,11 +86,13 @@ TELEGRAM_BOT_TOKEN=replace-with-your-telegram-bot-token
 TELEGRAM_CHAT_ID=replace-with-your-numeric-chat-id
 MY_AGENTIC_WALLET=0xYourBnbChainWalletAddress
 
-# BNB Chain endpoints. Use provider URLs that support historical eth_getLogs.
-BSC_HTTP_URL=https://your-bnb-http-rpc
-BSC_WSS_URL=wss://your-bnb-websocket-rpc
+# BNB Chain endpoints. Optional: public defaults are used when omitted.
+# Use provider URLs that support historical eth_getLogs for best results.
+# BSC_HTTP_URL=https://your-bnb-http-rpc
+# BSC_WSS_URL=wss://your-bnb-websocket-rpc
 
-# Required for automatic minting's verified-source/ABI safety gate.
+# Recommended: enables the verified-source/ABI check and full wallet
+# history loading. Without it, quality scores are capped lower.
 ETHERSCAN_API_KEY=your-etherscan-api-key
 
 # Optional: used as a fallback for wallet NFT history if eth_getLogs is capped.
@@ -95,8 +102,21 @@ BSC_HISTORY_API_KEY=your-etherscan-api-key
 # Optional: used as the comparison wallet for the exclusive mint access test.
 CONTROL_WALLET_NO_ID=0x0000000000000000000000000000000000000001
 
-# Minimum score required to auto-mint (0-7; defaults to 6).
-AUTO_MINT_THRESHOLD=6
+# Minimum score required to auto-mint exclusive mints (0-7; defaults to 4).
+AUTO_MINT_THRESHOLD=4
+
+# Minimum score for public-mint Telegram alerts (0-7; defaults to 4).
+# Exclusive mints always alert regardless of this setting.
+ALERT_THRESHOLD=4
+
+# Optional: cap concurrent candidate inspections (defaults to 4; useful
+# on small servers such as a 1 GB Oracle Micro).
+# MAX_CONCURRENT_CANDIDATES=4
+
+# Optional: initial holdings scan start when no history API key is set.
+# Defaults to the last 500,000 blocks instead of scanning from block 0.
+# NFT_HISTORY_START_BLOCK=59000000
+# NFT_INITIAL_SCAN_BLOCKS=500000
 
 # Mint cost policy. Defaults to free mints only.
 FREE_MINT_ONLY=true
@@ -189,7 +209,7 @@ control wallet are not treated as proof of exclusivity.
   supply/royalties passes with a declared cap of 5,555 or fewer or ERC-2981
   support. Activity, diversity, and supply/royalty signals can be manipulated
   and are not security guarantees.
-- `AUTO_MINT_THRESHOLD` sets the minimum score from 0 to 7 and defaults to 6.
+- `AUTO_MINT_THRESHOLD` sets the minimum score from 0 to 7 and defaults to 4.
   Any combination of the seven scored checks can meet the threshold, including
   when one or more core checks fail. Required ownership, access-gate,
   live-condition, and cost checks remain mandatory regardless of the threshold.

@@ -55,12 +55,31 @@ BAW_PACKAGE_ENTRY = os.path.join(
     "index.js",
 )
 
+# Keep in sync with MINT_FUNCTIONS in nft_telegram_scanner.py.
+# "{wallet}" is replaced with the wallet address padded to 32 bytes.
 MINT_CALLDATA = {
     "mint(1)": "0xa0712d680000000000000000000000000000000000000000000000000000000000000001",
-    "freeMint()": "0x438d1d8f",
-    "mint(0)": "0xa0712d680000000000000000000000000000000000000000000000000000000000000000",
+    "mint()": "0x1249c58b",
+    "freeMint()": "0x5b70ea9f",
     "claim()": "0x4e71d92d",
+    "publicMint()": "0x26092b83",
+    "mintNFT()": "0x14f710fe",
+    "safeMint()": "0x6871ee40",
+    "claimNFT()": "0x672756ad",
+    "mint(address)": "0x6a627842{wallet}",
+    "safeMint(address)": "0x40d097c3{wallet}",
+    "mint(address,uint256)": (
+        "0x40c10f19{wallet}"
+        "0000000000000000000000000000000000000000000000000000000000000001"
+    ),
+    "mint(0)": "0xa0712d680000000000000000000000000000000000000000000000000000000000000000",
 }
+
+
+def resolve_calldata(template: str, wallet_address: str) -> str:
+    return template.format(
+        wallet=wallet_address.lower().removeprefix("0x").zfill(64)
+    )
 
 # Configure Logging
 logging.basicConfig(
@@ -70,8 +89,16 @@ logging.basicConfig(
 )
 logger = logging.getLogger("ExecutionWorker")
 
-if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-    logger.critical("TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID must be set in environment variables.")
+_config_problems = []
+if not TELEGRAM_BOT_TOKEN or TELEGRAM_BOT_TOKEN == "YOUR_BOT_TOKEN":
+    _config_problems.append("TELEGRAM_BOT_TOKEN is not set in .env")
+if not TELEGRAM_CHAT_ID or TELEGRAM_CHAT_ID == "YOUR_CHAT_ID":
+    _config_problems.append("TELEGRAM_CHAT_ID is not set in .env")
+if not MY_AGENTIC_WALLET or not Web3.is_address(MY_AGENTIC_WALLET):
+    _config_problems.append("MY_AGENTIC_WALLET is not a valid address in .env")
+if _config_problems:
+    for _problem in _config_problems:
+        logger.critical("Configuration error: %s", _problem)
     sys.exit(1)
 
 w3 = Web3(Web3.HTTPProvider(BSC_HTTP_URL))
@@ -150,6 +177,23 @@ def init_db():
             cursor.execute(
                 "ALTER TABLE mints ADD COLUMN safety_approved INTEGER NOT NULL DEFAULT 0"
             )
+        if "retry_count" not in columns:
+            cursor.execute(
+                "ALTER TABLE mints ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0"
+            )
+        if "next_retry_at" not in columns:
+            cursor.execute("ALTER TABLE mints ADD COLUMN next_retry_at REAL")
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS worker_state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+        """)
+        # A crash/restart mid-mint must not strand rows in 'processing'.
+        cursor.execute(
+            "UPDATE mints SET status = 'pending', next_retry_at = NULL "
+            "WHERE status = 'processing'"
+        )
         conn.commit()
         conn.close()
         logger.info(f"Database initialized successfully ({DB_FILE}).")
@@ -428,8 +472,8 @@ async def execute_agentic_mint(
 ) -> Tuple[str, str]:
     logger.info(f"[{trigger_source}] Processing autonomous mint: Contract={contract_address}, Function={function_name}")
 
-    calldata = MINT_CALLDATA.get(function_name)
-    if not calldata:
+    calldata_template = MINT_CALLDATA.get(function_name)
+    if not calldata_template:
         return "failed", f"Unsupported mint function: {function_name}"
     if not wallet_ready.is_set():
         return "blocked", WALLET_NOT_CONNECTED_ERROR
@@ -439,6 +483,7 @@ async def execute_agentic_mint(
     wallet_address = MY_AGENTIC_WALLET
     if not wallet_address:
         return "blocked", "MY_AGENTIC_WALLET is not configured in .env."
+    calldata = resolve_calldata(calldata_template, wallet_address)
 
     try:
         preflight = await preflight_mint(contract_address, function_name, 0)
@@ -587,7 +632,9 @@ async def execute_agentic_mint(
         err_msg = str(e)
         logger.error(f"Agentic Wallet CLI error: {err_msg}")
         await telegram_service.send_message(f"❌ <b>Mint Error ({trigger_source}):</b>\n<code>{err_msg}</code>")
-        return "failed", err_msg
+        # CLI/network failures are usually transient: let the queue retry
+        # with backoff instead of killing the mint permanently.
+        return "blocked", err_msg
     except Exception as e:
         logger.exception("Unexpected error during autonomous execution.")
         return "failed", str(e)
@@ -803,7 +850,9 @@ async def assess_contract(
     if already_owned is True:
         blockers.append("Configured wallet already owns an NFT from this contract.")
     elif already_owned is None:
-        blockers.append("Wallet ownership could not be verified.")
+        # Not a blocker: auto-mint still requires verified non-ownership
+        # via required_checks, and manual mint gets a preview + confirm.
+        pass
     if not function_matches:
         blockers.append("The requested mint function did not pass a current wallet simulation.")
     if not nft_scanner.is_mint_cost_allowed(mint_value_wei):
@@ -905,6 +954,24 @@ nft_chain_monitor = (
 # ==========================================
 # AUTO-MINT ENGINE & TELEGRAM POLLER
 # ==========================================
+MAX_MINT_RETRIES = 5
+
+
+def retry_decision(status: str, retry_count: int) -> tuple[str, int, float | None]:
+    """Map an execution result to (new_status, new_retry_count, delay_s).
+
+    'blocked' results (wallet/Developer Mode off, score dip, transient
+    CLI error) are retried with exponential backoff up to
+    MAX_MINT_RETRIES, instead of dying permanently on first block.
+    """
+    if status != "blocked":
+        return status, retry_count, None
+    new_count = retry_count + 1
+    if new_count > MAX_MINT_RETRIES:
+        return "blocked", new_count, None
+    return "pending", new_count, min(3600.0, 60.0 * (2 ** (new_count - 1)))
+
+
 async def poll_db_auto_mints():
     logger.info(
         "Safety-approved mint queue active; legacy queue rows without fresh approval are ignored."
@@ -943,13 +1010,15 @@ async def poll_db_auto_mints():
             conn = get_db_connection()
             cursor = conn.cursor()
             cursor.execute("""
-                SELECT id, contract_address, function_name, quality_score
+                SELECT id, contract_address, function_name, quality_score,
+                       retry_count
                 FROM mints
                 WHERE status = 'pending'
                   AND safety_approved = 1
                   AND quality_score >= ?
+                  AND (next_retry_at IS NULL OR next_retry_at <= ?)
                 ORDER BY id ASC LIMIT 5
-            """, (nft_scanner.AUTO_MINT_THRESHOLD,))
+            """, (nft_scanner.AUTO_MINT_THRESHOLD, time.time()))
             rows = cursor.fetchall()
 
             for row in rows:
@@ -979,13 +1048,38 @@ async def poll_db_auto_mints():
                 tx_hash = result if status == "success" else None
                 order_id = result if status == "awaiting_confirmation" else None
                 error_log = result if status in {"failed", "blocked", "declined"} else None
+                new_status, new_retry_count, retry_delay = retry_decision(
+                    status, int(row["retry_count"] or 0)
+                )
+                next_retry_at = (
+                    time.time() + retry_delay if retry_delay else None
+                )
+                if new_status == "pending":
+                    logger.info(
+                        "Mint #%s blocked (%s); retry %s/%s in %ss.",
+                        mint_id,
+                        result,
+                        new_retry_count,
+                        MAX_MINT_RETRIES,
+                        int(retry_delay or 0),
+                    )
                 cursor.execute(
                     """
                     UPDATE mints
-                    SET status = ?, tx_hash = ?, order_id = ?, error_log = ?, executed_at = ?
+                    SET status = ?, tx_hash = ?, order_id = ?, error_log = ?,
+                        executed_at = ?, retry_count = ?, next_retry_at = ?
                     WHERE id = ?
                     """,
-                    (status, tx_hash, order_id, error_log, now, mint_id),
+                    (
+                        new_status,
+                        tx_hash,
+                        order_id,
+                        error_log,
+                        now,
+                        new_retry_count,
+                        next_retry_at,
+                        mint_id,
+                    ),
                 )
                 conn.commit()
                 if status == "success":
@@ -1044,9 +1138,39 @@ async def send_auto_mint_notification(
     )
 
 
+def _load_telegram_offset() -> int:
+    try:
+        conn = get_db_connection()
+        try:
+            row = conn.execute(
+                "SELECT value FROM worker_state WHERE key = 'telegram_offset'"
+            ).fetchone()
+            return int(row[0]) if row else 0
+        finally:
+            conn.close()
+    except Exception:
+        return 0
+
+
+def _save_telegram_offset(offset: int) -> None:
+    try:
+        conn = get_db_connection()
+        try:
+            conn.execute(
+                "INSERT INTO worker_state (key, value) VALUES ('telegram_offset', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (str(offset),),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.debug(f"Could not persist Telegram offset: {e}")
+
+
 async def poll_telegram_updates():
     global manual_nft_scan_requested
-    offset = 0
+    offset = _load_telegram_offset()
     logger.info("Telegram Callback Listener active.")
     while True:
         try:
@@ -1062,6 +1186,7 @@ async def poll_telegram_updates():
                     continue
                 for update in data.get("result", []):
                     offset = update["update_id"] + 1
+                    _save_telegram_offset(offset)
                     if "callback_query" in update:
                         cq = update["callback_query"]
                         cq_id, cb_data = cq["id"], cq.get("data", "")
@@ -1070,6 +1195,9 @@ async def poll_telegram_updates():
                             await telegram_nft_features.handle_callback(cq)
 
                         elif cb_data.startswith("auth:regen"):
+                            if str(((cq.get("message") or {}).get("chat") or {}).get("id")) != str(TELEGRAM_CHAT_ID):
+                                await telegram_service.answer_callback(cq_id, "This action is not authorized.")
+                                continue
                             await telegram_service.answer_callback(cq_id, "🔄 Generating fresh QR code...")
                             try:
                                 signin = await run_baw(["auth", "signin", "--json"])

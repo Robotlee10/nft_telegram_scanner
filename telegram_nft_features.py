@@ -118,6 +118,13 @@ def _preview_matches_mint(
     return True
 
 
+def resolve_calldata(template: str, wallet_address: str | None) -> str:
+    if "{wallet}" not in template:
+        return template
+    wallet = (wallet_address or "").lower().removeprefix("0x").zfill(64)
+    return template.format(wallet=wallet)
+
+
 class TelegramNftFeatures:
     def __init__(
         self,
@@ -210,6 +217,7 @@ class TelegramNftFeatures:
             )
             return True
 
+        calldata = resolve_calldata(calldata, self.wallet_address)
         contract = self.web3.to_checksum_address(match.group("contract"))
         try:
             value_wei = self.web3.to_wei(Decimal(match.group("value")), "ether")
@@ -570,6 +578,7 @@ class TelegramNftFeatures:
             )
             return True
 
+        calldata = resolve_calldata(calldata, self.wallet_address)
         contract = self.web3.to_checksum_address(contract_input)
         try:
             settings = await self.run_baw(["wallet", "settings", "--json"])

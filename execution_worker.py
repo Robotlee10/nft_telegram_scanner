@@ -6,6 +6,7 @@ Environment: Pterodactyl / Docker on bot-hosting.net
 """
 
 import os
+import re
 import sys
 import io
 import html
@@ -104,6 +105,22 @@ if _config_problems:
 w3 = Web3(Web3.HTTPProvider(BSC_HTTP_URL))
 wallet_ready = asyncio.Event()
 wallet_login_required = asyncio.Event()
+
+# Current Binance sign-in attempt. The Wallet App shows a 6-character
+# pairing code after scanning the QR; the user replies to the bot with
+# that code and ensure_wallet_connected() submits it via
+# `auth verify --qrCodeId <id> --code <code>`.
+_pending_signin: dict[str, str | None] = {"qr_code_id": None, "code": None}
+_pairing_code_received = asyncio.Event()
+
+
+def submit_pairing_code(code: str) -> bool:
+    """Record a pairing code received from the authorized Telegram chat."""
+    if not wallet_login_required.is_set() or not _pending_signin["qr_code_id"]:
+        return False
+    _pending_signin["code"] = code.strip().upper()
+    _pairing_code_received.set()
+    return True
 
 # Keep strong references to fire-and-forget tasks so they aren't garbage collected
 _background_tasks: set = set()
@@ -308,6 +325,16 @@ class TelegramService:
                 logger.error(f"Failed to send Telegram photo: {e}")
                 return None
 
+    async def delete_message(self, message_id: int) -> None:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            try:
+                await client.post(
+                    f"{self.api_base}/deleteMessage",
+                    json={"chat_id": self.chat_id, "message_id": message_id},
+                )
+            except Exception as e:
+                logger.debug(f"Could not delete Telegram message: {e}")
+
     async def answer_callback(self, callback_query_id: str, text: str):
         async with httpx.AsyncClient(timeout=10.0) as client:
             try:
@@ -422,11 +449,21 @@ async def send_qr_to_telegram(
         ]]
     }
     safe_url = html.escape(qr_url, quote=True)
+    if pairing_code:
+        code_line = (
+            f"🔢 <b>Pairing Code:</b> "
+            f"<code>{html.escape(str(pairing_code))}</code>\n"
+        )
+    else:
+        code_line = (
+            "🔢 After scanning, the Binance app shows a 6-character code. "
+            "<b>Reply to this bot with that code</b> to finish sign-in.\n"
+        )
     caption = (
         f"🔐 <b>{html.escape(title)}</b>\n\n"
         f"Scan the QR code above or open the direct sign-in link below:\n"
         f"🔗 <b>Sign-In Link:</b> <a href='{safe_url}'>{html.escape(qr_url)}</a>\n\n"
-        f"🔢 <b>Pairing Code:</b> <code>{html.escape(str(pairing_code or ''))}</code>\n"
+        f"{code_line}"
         f"⏱️ <i>Expires in 5 minutes. Tap below to regenerate if needed.</i>"
     )
     result = await telegram_service.send_photo(qr_bytes, caption, reply_markup=markup)
@@ -436,7 +473,7 @@ async def send_qr_to_telegram(
     fallback = await telegram_service.send_message(
         "🔐 <b>Binance Agentic Wallet Sign-In Required</b>\n\n"
         f"🔗 <b>Sign-In Link:</b> <a href='{safe_url}'>{html.escape(qr_url)}</a>\n\n"
-        f"🔢 <b>Pairing Code:</b> <code>{html.escape(str(pairing_code or ''))}</code>\n"
+        f"{code_line}"
         "⏱️ <i>Expires in 5 minutes.</i>",
         reply_markup=markup,
     )
@@ -468,6 +505,9 @@ async def ensure_wallet_connected():
                 )
             qr_code_id = str(qr_code_id)
 
+            _pending_signin["qr_code_id"] = qr_code_id
+            _pending_signin["code"] = None
+            _pairing_code_received.clear()
             delivered = await send_qr_to_telegram(qr_url, qr_code_id, pairing_code)
             if not delivered:
                 raise WalletCLIError(
@@ -476,10 +516,31 @@ async def ensure_wallet_connected():
                     "have pressed Start on the bot."
                 )
 
-            await run_baw(
-                ["auth", "verify", "--qrCodeId", qr_code_id, "--json"],
-                timeout=330.0,
+            logger.info(
+                "Wallet sign-in QR sent to Telegram; waiting for the "
+                "pairing code reply from the authorized chat."
             )
+            try:
+                await asyncio.wait_for(_pairing_code_received.wait(), timeout=270.0)
+            except TimeoutError as error:
+                raise WalletCLIError(
+                    "No pairing code received from Telegram within 4.5 "
+                    "minutes; a fresh QR code will be sent."
+                ) from error
+            # A regenerated QR may have replaced the pending attempt.
+            verify_qr_id = _pending_signin["qr_code_id"] or qr_code_id
+            verify_code = _pending_signin["code"] or ""
+            await run_baw(
+                [
+                    "auth", "verify",
+                    "--qrCodeId", verify_qr_id,
+                    "--code", verify_code,
+                    "--json",
+                ],
+                timeout=120.0,
+            )
+            _pending_signin["qr_code_id"] = None
+            _pending_signin["code"] = None
 
         status = await run_baw(["wallet", "status", "--json"])
         if status.get("status") != "CONNECTED":
@@ -1254,6 +1315,9 @@ async def poll_telegram_updates():
                                 qr_code_id = signin.get("qrCodeId")
                                 pairing_code = signin.get("pairingCode")
                                 if qr_url:
+                                    _pending_signin["qr_code_id"] = str(qr_code_id or "")
+                                    _pending_signin["code"] = None
+                                    _pairing_code_received.clear()
                                     await send_qr_to_telegram(
                                         qr_url,
                                         str(qr_code_id or ""),
@@ -1266,6 +1330,21 @@ async def poll_telegram_updates():
                         message = update["message"]
                         text = message.get("text", "")
                         command = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text else ""
+                        if (
+                            wallet_login_required.is_set()
+                            and str((message.get("chat") or {}).get("id")) == str(TELEGRAM_CHAT_ID)
+                            and re.fullmatch(r"[A-Za-z0-9]{6}", text.strip())
+                        ):
+                            if submit_pairing_code(text):
+                                # Best effort: remove the code from chat.
+                                if message.get("message_id"):
+                                    await telegram_service.delete_message(
+                                        message["message_id"]
+                                    )
+                                await telegram_service.send_message(
+                                    "🔐 Pairing code received; confirming wallet sign-in…"
+                                )
+                            continue
                         if command == "/scannft":
                             if str((message.get("chat") or {}).get("id")) != str(TELEGRAM_CHAT_ID):
                                 continue

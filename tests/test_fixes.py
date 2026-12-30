@@ -400,17 +400,29 @@ class LiveBugRegressionTests(unittest.IsolatedAsyncioTestCase):
             {"addresses": [{"binanceChainId": "56", "address": AGENTIC}]},
         ]
 
+        verify_args = []
+
         async def fake_run_baw(arguments, timeout=30.0):
+            if arguments[:2] == ["auth", "verify"]:
+                verify_args.extend(arguments)
             return responses.pop(0)
+
+        async def fake_send_qr(*args, **kwargs):
+            # Simulate the user replying with the app pairing code.
+            worker.wallet_login_required.set()
+            assert worker.submit_pairing_code("ab12cd")
+            return True
 
         with patch.object(worker, "run_baw", side_effect=fake_run_baw), \
             patch.object(
                 worker, "send_qr_to_telegram",
-                new=AsyncMock(return_value=True),
+                new=AsyncMock(side_effect=fake_send_qr),
             ) as send_qr, \
             patch.object(worker, "clear_wallet_login_markers"):
             await worker.ensure_wallet_connected()
         self.assertEqual(send_qr.await_args.args[2], "654321")
+        self.assertIn("--code", verify_args)
+        self.assertIn("AB12CD", verify_args)
 
 
 if __name__ == "__main__":

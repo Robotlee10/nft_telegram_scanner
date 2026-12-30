@@ -39,7 +39,7 @@ load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 MY_AGENTIC_WALLET = os.getenv("MY_AGENTIC_WALLET")
-BSC_HTTP_URL = os.getenv("BSC_HTTP_URL", "https://bsc-dataseed1.binance.org/")
+BSC_HTTP_URL = os.getenv("BSC_HTTP_URL", "https://bsc-rpc.publicnode.com")
 
 DB_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agentic_mints.db")
 BSC_CHAIN_ID = 56
@@ -454,12 +454,19 @@ async def ensure_wallet_connected():
             qr_url = signin.get("urlForWeb")
             qr_code_id = signin.get("qrCodeId")
             pairing_code = signin.get("pairingCode")
-            if not isinstance(qr_url, str) or not qr_url:
-                raise WalletCLIError("Sign-in response did not contain a QR URL.")
-            if not isinstance(qr_code_id, str) or not qr_code_id:
-                raise WalletCLIError("Sign-in response did not contain a QR code ID.")
-            if not isinstance(pairing_code, str) or not pairing_code:
-                raise WalletCLIError("Sign-in response did not contain the QR code details.")
+            if pairing_code is not None:
+                # The CLI may return the pairing code as a number.
+                pairing_code = str(pairing_code)
+            if not isinstance(qr_url, str) or not qr_url or not qr_code_id:
+                # Log field names/types only, never the sign-in values.
+                logger.error(
+                    "Unexpected sign-in response fields: %s",
+                    {k: type(v).__name__ for k, v in signin.items()},
+                )
+                raise WalletCLIError(
+                    "Sign-in response did not contain a QR URL / code ID."
+                )
+            qr_code_id = str(qr_code_id)
 
             delivered = await send_qr_to_telegram(qr_url, qr_code_id, pairing_code)
             if not delivered:

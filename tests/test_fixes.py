@@ -358,5 +358,60 @@ class QueueDedupTests(unittest.IsolatedAsyncioTestCase):
         scanner._PENDING_CANDIDATES = 0
 
 
+class LiveBugRegressionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_alert_without_button_omits_reply_markup(self):
+        captured = {}
+
+        class FakeResponse:
+            is_success = True
+            status_code = 200
+
+            @staticmethod
+            def json():
+                return {"ok": True}
+
+        class FakeClient:
+            async def post(self, url, json=None, timeout=None):
+                captured.update(json or {})
+                return FakeResponse()
+
+        quality = {
+            "passed_count": 5, "score_str": "5/7 checks",
+            "score_checks": {}, "auto_mint_blockers": [],
+            "details": {}, "required_checks": {},
+        }
+        await scanner.send_telegram_alert(
+            FakeClient(), CONTRACT, "ERC-721", "mint()",
+            "0x" + "00" * 32, quality, "exclusive",
+            queue_status="queued", manual_mint_available=False,
+        )
+        self.assertNotIn("reply_markup", captured)
+
+    async def test_numeric_pairing_code_is_accepted(self):
+        responses = [
+            {"status": "UNCONNECTED"},
+            {
+                "urlForWeb": "https://example.com/signin",
+                "qrCodeId": "qr-1",
+                "pairingCode": 654321,
+            },
+            {"status": "SUCCESS"},
+            {"status": "CONNECTED"},
+            {"addresses": [{"binanceChainId": "56", "address": AGENTIC}]},
+        ]
+
+        async def fake_run_baw(arguments, timeout=30.0):
+            return responses.pop(0)
+
+        with patch.object(worker, "run_baw", side_effect=fake_run_baw), \
+            patch.object(
+                worker, "send_qr_to_telegram",
+                new=AsyncMock(return_value=True),
+            ) as send_qr, \
+            patch.object(worker, "clear_wallet_login_markers"):
+            await worker.ensure_wallet_connected()
+        self.assertEqual(send_qr.await_args.args[2], "654321")
+
+
 if __name__ == "__main__":
     unittest.main()

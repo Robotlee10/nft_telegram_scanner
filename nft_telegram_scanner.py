@@ -1357,8 +1357,11 @@ async def send_telegram_alert(
         "text": message,
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
-        "reply_markup": reply_markup
     }
+    # Telegram rejects "reply_markup": null with HTTP 400
+    # ("object expected as reply markup"); omit the key instead.
+    if reply_markup is not None:
+        payload["reply_markup"] = reply_markup
 
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     for attempt in range(3):
@@ -1395,6 +1398,9 @@ async def send_telegram_alert(
                 res.status_code,
                 description,
             )
+            if res.status_code == 400:
+                # Malformed request: retrying cannot help.
+                return
         except httpx.HTTPError:
             logging.exception(
                 "Telegram detection alert request failed (attempt %s/3) for %s.",

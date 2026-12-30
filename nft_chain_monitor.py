@@ -439,10 +439,11 @@ class NftChainMonitor:
                             "initial_scan_completed": 1,
                             "initial_scan_complete": 1,
                         }
-                    except Exception:
-                        logger.exception(
-                            "History API initial scan failed; falling back "
-                            "to a bounded recent-block scan."
+                    except Exception as error:
+                        logger.warning(
+                            "History API initial scan failed (%s); falling "
+                            "back to a bounded recent-block scan.",
+                            error,
                         )
                 start_env = os.getenv("NFT_HISTORY_START_BLOCK")
                 if start_env and start_env.isdigit():
@@ -772,8 +773,9 @@ class NftChainMonitor:
                 await asyncio.sleep(15)
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                logger.exception(
-                    "On-chain NFT scan failed; retrying after 60 seconds."
+            except Exception as error:
+                logger.error(
+                    "On-chain NFT scan failed (%s); retrying after 60 seconds.",
+                    error,
                 )
                 await asyncio.sleep(60)

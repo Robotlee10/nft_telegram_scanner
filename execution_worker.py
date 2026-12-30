@@ -289,7 +289,21 @@ class TelegramService:
                 data["reply_markup"] = json.dumps(reply_markup)
             try:
                 resp = await client.post(f"{self.api_base}/sendPhoto", data=data, files=files)
-                return resp.json()
+                try:
+                    result = resp.json()
+                except ValueError:
+                    logger.error(
+                        "Telegram sendPhoto returned invalid JSON (HTTP %s).",
+                        resp.status_code,
+                    )
+                    return None
+                if resp.status_code != 200 or result.get("ok") is not True:
+                    logger.error(
+                        "Telegram sendPhoto failed (HTTP %s): %s",
+                        resp.status_code,
+                        result.get("description", "Telegram API rejected the photo."),
+                    )
+                return result
             except Exception as e:
                 logger.error(f"Failed to send Telegram photo: {e}")
                 return None
@@ -393,6 +407,42 @@ def generate_qr_bytes(url: str) -> bytes:
     return buf.getvalue()
 
 
+async def send_qr_to_telegram(
+    qr_url: str,
+    qr_code_id: str,
+    pairing_code: str | None,
+    title: str = "Binance Agentic Wallet Sign-In Required",
+) -> bool:
+    """Send the sign-in QR photo; fall back to a text link if Telegram
+    rejects the photo, so sign-in never fails silently."""
+    qr_bytes = generate_qr_bytes(qr_url)
+    markup = {
+        "inline_keyboard": [[
+            {"text": "🔄 Regenerate QR Code", "callback_data": f"auth:regen:{qr_code_id}"}
+        ]]
+    }
+    safe_url = html.escape(qr_url, quote=True)
+    caption = (
+        f"🔐 <b>{html.escape(title)}</b>\n\n"
+        f"Scan the QR code above or open the direct sign-in link below:\n"
+        f"🔗 <b>Sign-In Link:</b> <a href='{safe_url}'>{html.escape(qr_url)}</a>\n\n"
+        f"🔢 <b>Pairing Code:</b> <code>{html.escape(str(pairing_code or ''))}</code>\n"
+        f"⏱️ <i>Expires in 5 minutes. Tap below to regenerate if needed.</i>"
+    )
+    result = await telegram_service.send_photo(qr_bytes, caption, reply_markup=markup)
+    if isinstance(result, dict) and result.get("ok") is True:
+        return True
+    logger.warning("QR photo was not delivered; sending the sign-in link as text.")
+    fallback = await telegram_service.send_message(
+        "🔐 <b>Binance Agentic Wallet Sign-In Required</b>\n\n"
+        f"🔗 <b>Sign-In Link:</b> <a href='{safe_url}'>{html.escape(qr_url)}</a>\n\n"
+        f"🔢 <b>Pairing Code:</b> <code>{html.escape(str(pairing_code or ''))}</code>\n"
+        "⏱️ <i>Expires in 5 minutes.</i>",
+        reply_markup=markup,
+    )
+    return isinstance(fallback, dict) and fallback.get("ok") is True
+
+
 async def ensure_wallet_connected():
     status = await run_baw(["wallet", "status", "--json"])
     if status.get("status") != "CONNECTED":
@@ -411,21 +461,13 @@ async def ensure_wallet_connected():
             if not isinstance(pairing_code, str) or not pairing_code:
                 raise WalletCLIError("Sign-in response did not contain the QR code details.")
 
-            # Send QR code image, sign-in link, & pairing details to Telegram with a regenerate button
-            qr_bytes = generate_qr_bytes(qr_url)
-            markup = {
-                "inline_keyboard": [[
-                    {"text": "🔄 Regenerate QR Code", "callback_data": f"auth:regen:{qr_code_id}"}
-                ]]
-            }
-            caption = (
-                f"🔐 <b>Binance Agentic Wallet Sign-In Required</b>\n\n"
-                f"Scan the QR code above or open the direct sign-in link below:\n"
-                f"🔗 <b>Sign-In Link:</b> <a href='{qr_url}'>{qr_url}</a>\n\n"
-                f"🔢 <b>Pairing Code:</b> <code>{pairing_code}</code>\n"
-                f"⏱️ <i>Expires in 5 minutes. Tap below to regenerate if needed.</i>"
-            )
-            await telegram_service.send_photo(qr_bytes, caption, reply_markup=markup)
+            delivered = await send_qr_to_telegram(qr_url, qr_code_id, pairing_code)
+            if not delivered:
+                raise WalletCLIError(
+                    "Could not deliver the wallet sign-in QR/link to Telegram. "
+                    "Check TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID and that you "
+                    "have pressed Start on the bot."
+                )
 
             await run_baw(
                 ["auth", "verify", "--qrCodeId", qr_code_id, "--json"],
@@ -1205,19 +1247,12 @@ async def poll_telegram_updates():
                                 qr_code_id = signin.get("qrCodeId")
                                 pairing_code = signin.get("pairingCode")
                                 if qr_url:
-                                    qr_bytes = generate_qr_bytes(qr_url)
-                                    markup = {
-                                        "inline_keyboard": [[
-                                            {"text": "🔄 Regenerate QR Code", "callback_data": f"auth:regen:{qr_code_id}"}
-                                        ]]
-                                    }
-                                    caption = (
-                                        f"🔐 <b>Regenerated Binance Sign-In QR Code</b>\n\n"
-                                        f"🔗 <b>Sign-In Link:</b> <a href='{qr_url}'>{qr_url}</a>\n\n"
-                                        f"🔢 <b>Pairing Code:</b> <code>{pairing_code}</code>\n"
-                                        f"⏱️ <i>Expires in 5 minutes. Tap below to regenerate if needed.</i>"
+                                    await send_qr_to_telegram(
+                                        qr_url,
+                                        str(qr_code_id or ""),
+                                        pairing_code,
+                                        title="Regenerated Binance Sign-In QR Code",
                                     )
-                                    await telegram_service.send_photo(qr_bytes, caption, reply_markup=markup)
                             except Exception as ex:
                                 logger.error(f"Failed to regenerate QR code: {ex}")
                     elif "message" in update:

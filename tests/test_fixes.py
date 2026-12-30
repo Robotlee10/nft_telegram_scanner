@@ -316,5 +316,21 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(len(problems), 3)
 
 
+class QrDeliveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_photo_rejection_falls_back_to_text_link(self):
+        fake = MagicMock()
+        fake.send_photo = AsyncMock(return_value={"ok": False, "description": "bad caption"})
+        fake.send_message = AsyncMock(return_value={"ok": True})
+        with patch.object(worker, "telegram_service", fake):
+            delivered = await worker.send_qr_to_telegram(
+                "https://example.com/signin?a=1&b=2", "qr123", "123456"
+            )
+        self.assertTrue(delivered)
+        fake.send_message.assert_awaited_once()
+        # URL must be HTML-escaped in the caption (& -> &amp;)
+        caption = fake.send_photo.await_args.args[1]
+        self.assertIn("a=1&amp;b=2", caption)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -332,5 +332,31 @@ class QrDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("a=1&amp;b=2", caption)
 
 
+class QueueDedupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_duplicate_contract_events_queue_once(self):
+        message = {
+            "method": "eth_subscription",
+            "params": {"result": {
+                "address": CONTRACT,
+                "transactionHash": "0x" + "00" * 32,
+                "blockNumber": "0x1",
+            }},
+        }
+        scanner._QUEUED_CANDIDATES.clear()
+        scanner._PENDING_CANDIDATES = 0
+        with patch.object(scanner, "get_local_record", return_value=None), \
+            patch.object(
+                scanner, "process_contract_candidate_logged",
+                new=AsyncMock(),
+            ) as process:
+            for _ in range(50):
+                scanner.queue_candidate_from_notification(MagicMock(), message)
+            await asyncio.sleep(0.05)
+        self.assertEqual(process.call_count, 1)
+        self.assertEqual(scanner._PENDING_CANDIDATES, 1)
+        scanner._QUEUED_CANDIDATES.clear()
+        scanner._PENDING_CANDIDATES = 0
+
+
 if __name__ == "__main__":
     unittest.main()

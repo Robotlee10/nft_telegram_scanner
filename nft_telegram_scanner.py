@@ -4,6 +4,7 @@ import base64
 import html
 import ipaddress
 import json
+import time
 import logging
 import socket
 import sqlite3
@@ -1411,6 +1412,12 @@ ACTIVE_PROCESSING = set()
 _CANDIDATE_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_CANDIDATES)
 _PENDING_CANDIDATES = 0
 MAX_PENDING_CANDIDATES = 200
+# Contracts already queued or being processed. BSC batch mints emit many
+# events for the same contract in one block; without this, duplicates
+# fill the whole queue and starve genuinely new contracts.
+_QUEUED_CANDIDATES: set[str] = set()
+_DROPPED_EVENTS = 0
+_LAST_DROP_LOG = 0.0
 
 
 async def process_contract_candidate(http_client: httpx.AsyncClient, contract_address: str, tx_hash: str):
@@ -1539,10 +1546,11 @@ async def process_contract_candidate_logged(
         logging.exception("Unhandled candidate processing error for %s (tx %s).", contract_address, tx_hash)
     finally:
         _PENDING_CANDIDATES = max(0, _PENDING_CANDIDATES - 1)
+        _QUEUED_CANDIDATES.discard(contract_address.lower())
 
 
 def queue_candidate_from_notification(http_client: httpx.AsyncClient, message: dict) -> None:
-    global _PENDING_CANDIDATES
+    global _PENDING_CANDIDATES, _DROPPED_EVENTS, _LAST_DROP_LOG
     if message.get("method") != "eth_subscription":
         return
     log = message.get("params", {}).get("result", {})
@@ -1550,16 +1558,43 @@ def queue_candidate_from_notification(http_client: httpx.AsyncClient, message: d
     transaction_hash = log.get("transactionHash")
     if not contract_address or not transaction_hash:
         return
-    if contract_address.lower() in ACTIVE_PROCESSING:
+    addr = contract_address.lower()
+    if addr in ACTIVE_PROCESSING or addr in _QUEUED_CANDIDATES:
         return
+    # Cheap local check before queueing: already minted, or alerted
+    # within the 1-hour reminder cooldown.
+    try:
+        record = get_local_record(addr)
+    except Exception:
+        record = None
+    if record:
+        if record["minted"] is True:
+            return
+        last_notified = record["last_notified_at"]
+        if last_notified:
+            try:
+                last_dt = datetime.fromisoformat(
+                    last_notified.replace("Z", "+00:00")
+                )
+                if (datetime.now(timezone.utc) - last_dt).total_seconds() < 3600:
+                    return
+            except Exception:
+                pass
     if _PENDING_CANDIDATES >= MAX_PENDING_CANDIDATES:
-        logging.warning(
-            "Candidate queue full (%s pending); dropping mint event for %s.",
-            _PENDING_CANDIDATES,
-            contract_address,
-        )
+        _DROPPED_EVENTS += 1
+        now = time.monotonic()
+        if now - _LAST_DROP_LOG >= 60:
+            logging.warning(
+                "Candidate queue full (%s pending); dropped %s mint "
+                "events in the last minute.",
+                _PENDING_CANDIDATES,
+                _DROPPED_EVENTS,
+            )
+            _DROPPED_EVENTS = 0
+            _LAST_DROP_LOG = now
         return
     _PENDING_CANDIDATES += 1
+    _QUEUED_CANDIDATES.add(addr)
     logging.info(
         "Received NFT mint event for %s in block %s.",
         contract_address,
